@@ -19,7 +19,7 @@ public class RuleScannerService {
     );
 
     private static final Pattern BUDGET_PATTERN = Pattern.compile(
-            "(?:₹|rs\\.?|inr|\\$|usd|€|eur)\\s?\\d[\\d,]*(?:\\.\\d{1,2})?(?:\\s?(?:k|l|lakh|lakhs|cr|crore)\\b)?|\\b\\d[\\d,]*(?:\\.\\d{1,2})?\\s?(?:k|lakh|lakhs|cr|crore|dollars|rupees|inr|usd)\\b",
+            "(?:₹|rs\\.?|inr|\\$|usd|€|eur)\\s?\\d(?:[\\d,]*\\d)?(?:\\.\\d{1,2})?(?:\\s?(?:k|l|lakh|lakhs|cr|crore)\\b)?|\\b\\d(?:[\\d,]*\\d)?(?:\\.\\d{1,2})?\\s?(?:k|lakh|lakhs|cr|crore|dollars|rupees|inr|usd)\\b",
             Pattern.CASE_INSENSITIVE
     );
 
@@ -38,7 +38,7 @@ public class RuleScannerService {
         Set<String> seen = new LinkedHashSet<>();
 
         extractMatches(text, VAGUE_WORDS, "VAGUE_WORD",
-                "Subjective or unmeasurable phrasing — needs clarification.", flags, seen);
+                "Subjective or unmeasurable phrasing - needs clarification.", flags, seen);
         extractMatches(text, BUDGET_PATTERN, "BUDGET_DETECTED",
                 "Possible budget figure mentioned.", flags, seen);
         extractMatches(text, DATE_PATTERN, "DATE_DETECTED",
@@ -53,9 +53,9 @@ public class RuleScannerService {
                                 List<RuleFlag> flags, Set<String> seen) {
         Matcher matcher = pattern.matcher(text);
         while (matcher.find()) {
-            String match = matcher.group().trim();
+            String match = matcher.group().trim().replaceAll("[,.;:]+$", "");
             String key = type + ":" + match.toLowerCase();
-            if (seen.add(key)) {
+            if (!match.isBlank() && seen.add(key)) {
                 flags.add(new RuleFlag(type, match, note));
             }
         }

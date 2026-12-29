@@ -11,6 +11,7 @@ import java.util.List;
 public class AntiHallucinationService {
 
     public List<ExtractedItem> verify(String rawText, List<ExtractedItem> items) {
+        String lowerSource = rawText.toLowerCase();
         String normalizedSource = normalize(rawText);
         List<ExtractedItem> verified = new ArrayList<>();
 
@@ -24,15 +25,26 @@ public class AntiHallucinationService {
                     && !item.quote().isBlank()
                     && normalizedSource.contains(normalize(item.quote()));
 
+            Integer startIndex = null;
+            Integer endIndex = null;
+            if (existsVerbatim) {
+                int idx = lowerSource.indexOf(item.quote().trim().toLowerCase());
+                if (idx >= 0) {
+                    startIndex = idx;
+                    endIndex = idx + item.quote().trim().length();
+                }
+            }
+
             if (item.status() == RequirementStatus.CONFIRMED && !existsVerbatim) {
-                // Downgrade hallucinated/unverified quote to UNCLEAR
                 verified.add(new ExtractedItem(
                         item.category(),
                         item.requirement(),
                         RequirementStatus.UNCLEAR,
                         item.quote(),
                         false,
-                        "Auto-downgraded: quote could not be verified verbatim in the original request."
+                        "Auto-downgraded: quote could not be verified verbatim in the original request.",
+                        null,
+                        null
                 ));
             } else {
                 verified.add(new ExtractedItem(
@@ -41,7 +53,9 @@ public class AntiHallucinationService {
                         item.status(),
                         item.quote(),
                         existsVerbatim,
-                        item.reason()
+                        item.reason(),
+                        startIndex,
+                        endIndex
                 ));
             }
         }

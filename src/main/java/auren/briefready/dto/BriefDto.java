@@ -25,13 +25,34 @@ public class BriefDto {
             RequirementStatus status, // CONFIRMED, UNCLEAR, or MISSING
             String quote,             // exact quote from client text (null if MISSING)
             boolean quoteVerified,    // true only if verbatim check passes in Stage 4
-            String reason             // why it's flagged (e.g., "Vague term: 'ASAP'")
+            String reason,            // why it's flagged (e.g., "Vague term: 'ASAP'")
+            Integer startIndex,       // start char offset in originalText for click-to-highlight (null if unverified/MISSING)
+            Integer endIndex          // end char offset in originalText (null if unverified/MISSING)
     ) {}
 
     public record RuleFlag(
             String type,   // "VAGUE_WORD", "BUDGET_DETECTED", "DATE_DETECTED", "COUNT_DETECTED"
             String match,  // exact matched word/phrase
             String note
+    ) {}
+
+    // Contract for Ashish's Python/Qwen2.5-3B-Instruct service
+    public record SlmRequest(
+            String rawText,
+            String projectType,
+            List<String> checklist
+    ) {}
+
+    public record SlmItem(
+            String category,
+            String requirement,
+            String status, // "CONFIRMED", "UNCLEAR", or "MISSING"
+            String quote,
+            String reason
+    ) {}
+
+    public record SlmResponse(
+            List<SlmItem> items
     ) {}
 
     public record AnalyzeResponse(

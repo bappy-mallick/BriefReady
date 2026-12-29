@@ -3,33 +3,104 @@ package auren.briefready.service;
 import auren.briefready.dto.BriefDto.ExtractedItem;
 import auren.briefready.dto.BriefDto.RequirementStatus;
 import auren.briefready.dto.BriefDto.RuleFlag;
+import auren.briefready.dto.BriefDto.SlmItem;
+import auren.briefready.dto.BriefDto.SlmRequest;
+import auren.briefready.dto.BriefDto.SlmResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestClient;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 
 @Service
 public class AiExtractionService {
 
+    private static final Logger log = LoggerFactory.getLogger(AiExtractionService.class);
+
     @Value("${app.ai.slm-url:}")
     private String slmUrl;
+
+    @Value("${app.ai.slm-api-key:}")
+    private String slmApiKey;
+
+    @Value("${app.ai.timeout-seconds:15}")
+    private int timeoutSeconds;
 
     public record ExtractionResult(String aiMode, List<ExtractedItem> items) {}
 
     public ExtractionResult extract(String rawText, String projectType,
                                     List<RuleFlag> ruleFlags, List<String> checklist) {
-        // Once Ashish's Python/Qwen2.5-3B-Instruct endpoint is live, wire the HTTP POST call here
         if (slmUrl != null && !slmUrl.isBlank()) {
-            try {
-                // Placeholder for live Hugging Face SLM call with retry
-                // return new ExtractionResult("SLM_LIVE", callSlm(...));
-            } catch (Exception ignored) {
-                // Fall through cleanly to deterministic fallback
+            for (int attempt = 1; attempt <= 2; attempt++) {
+                try {
+                    List<ExtractedItem> slmItems = callSlm(rawText, projectType, checklist);
+                    if (!slmItems.isEmpty()) {
+                        return new ExtractionResult("SLM_LIVE", slmItems);
+                    }
+                } catch (Exception ex) {
+                    log.warn("SLM call attempt {} failed: {}", attempt, ex.getMessage());
+                }
             }
+            log.warn("SLM unavailable after retries; falling back to RULE_FALLBACK.");
         }
 
         return new ExtractionResult("RULE_FALLBACK", runFallback(rawText, projectType, ruleFlags, checklist));
+    }
+
+    private List<ExtractedItem> callSlm(String rawText, String projectType, List<String> checklist) {
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(Duration.ofSeconds(timeoutSeconds));
+        factory.setReadTimeout(Duration.ofSeconds(timeoutSeconds));
+
+        RestClient.Builder builder = RestClient.builder().requestFactory(factory);
+        RestClient client = builder.build();
+
+        RestClient.RequestBodySpec request = client.post()
+                .uri(slmUrl)
+                .contentType(MediaType.APPLICATION_JSON);
+
+        if (slmApiKey != null && !slmApiKey.isBlank()) {
+            request.header("Authorization", "Bearer " + slmApiKey);
+        }
+
+        SlmResponse response = request
+                .body(new SlmRequest(rawText, projectType, checklist))
+                .retrieve()
+                .body(SlmResponse.class);
+
+        if (response == null || response.items() == null) {
+            return List.of();
+        }
+
+        List<ExtractedItem> mapped = new ArrayList<>();
+        for (SlmItem item : response.items()) {
+            mapped.add(new ExtractedItem(
+                    item.category() != null ? item.category() : "General",
+                    item.requirement() != null ? item.requirement() : "",
+                    parseStatus(item.status()),
+                    item.quote(),
+                    false,
+                    item.reason() != null ? item.reason() : "Extracted by SLM.",
+                    null,
+                    null
+            ));
+        }
+        return mapped;
+    }
+
+    private RequirementStatus parseStatus(String status) {
+        if (status == null) return RequirementStatus.UNCLEAR;
+        return switch (status.trim().toUpperCase()) {
+            case "CONFIRMED" -> RequirementStatus.CONFIRMED;
+            case "MISSING" -> RequirementStatus.MISSING;
+            default -> RequirementStatus.UNCLEAR;
+        };
     }
 
     private List<ExtractedItem> runFallback(String rawText, String projectType,
@@ -37,7 +108,6 @@ public class AiExtractionService {
         List<ExtractedItem> items = new ArrayList<>();
         String lower = rawText.toLowerCase();
 
-        // Surface Stage 1 flags directly as items with exact quotes
         for (RuleFlag flag : ruleFlags) {
             switch (flag.type()) {
                 case "VAGUE_WORD" -> items.add(new ExtractedItem(
@@ -46,7 +116,9 @@ public class AiExtractionService {
                         RequirementStatus.UNCLEAR,
                         flag.match(),
                         false,
-                        flag.note()
+                        flag.note(),
+                        null,
+                        null
                 ));
                 case "BUDGET_DETECTED" -> items.add(new ExtractedItem(
                         "Budget",
@@ -54,7 +126,9 @@ public class AiExtractionService {
                         RequirementStatus.CONFIRMED,
                         flag.match(),
                         false,
-                        "Detected in client request."
+                        "Detected in client request.",
+                        null,
+                        null
                 ));
                 case "DATE_DETECTED" -> items.add(new ExtractedItem(
                         "Timeline",
@@ -62,7 +136,9 @@ public class AiExtractionService {
                         RequirementStatus.CONFIRMED,
                         flag.match(),
                         false,
-                        "Detected in client request."
+                        "Detected in client request.",
+                        null,
+                        null
                 ));
                 case "COUNT_DETECTED" -> items.add(new ExtractedItem(
                         "Scope / Volume",
@@ -70,12 +146,13 @@ public class AiExtractionService {
                         RequirementStatus.CONFIRMED,
                         flag.match(),
                         false,
-                        "Detected in client request."
+                        "Detected in client request.",
+                        null,
+                        null
                 ));
             }
         }
 
-        // Check project type itself
         if (!projectType.equals("General")) {
             items.add(new ExtractedItem(
                     "Project Type",
@@ -83,11 +160,12 @@ public class AiExtractionService {
                     RequirementStatus.CONFIRMED,
                     findBestSnippet(rawText, projectType),
                     false,
-                    "Inferred from project keywords."
+                    "Inferred from project keywords.",
+                    null,
+                    null
             ));
         }
 
-        // Compare against Stage 2 RAG checklist to flag missing items
         for (String checkItem : checklist) {
             String checkLower = checkItem.toLowerCase();
             boolean covered =
@@ -105,7 +183,9 @@ public class AiExtractionService {
                         RequirementStatus.MISSING,
                         null,
                         false,
-                        "Standard " + projectType + " decision not specified in the request."
+                        "Standard " + projectType + " decision not specified in the request.",
+                        null,
+                        null
                 ));
             }
         }
