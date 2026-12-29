@@ -75,8 +75,12 @@ public class AiExtractionService {
         // Read as raw String first so application/octet-stream from Modal doesn't break deserialization
         String rawResponse = request
                 .body(new SlmRequest(rawText, projectType, checklist))
-                .retrieve()
-                .body(String.class);
+                .exchange((req, res) -> {
+                    if (res.getStatusCode().isError()) {
+                        throw new RuntimeException("SLM HTTP " + res.getStatusCode());
+                    }
+                    return new String(res.getBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                });
 
         if (rawResponse == null || rawResponse.isBlank()) {
             return List.of();
