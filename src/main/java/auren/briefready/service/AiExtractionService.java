@@ -6,6 +6,7 @@ import auren.briefready.dto.BriefDto.RuleFlag;
 import auren.briefready.dto.BriefDto.SlmItem;
 import auren.briefready.dto.BriefDto.SlmRequest;
 import auren.briefready.dto.BriefDto.SlmResponse;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -23,13 +24,15 @@ public class AiExtractionService {
 
     private static final Logger log = LoggerFactory.getLogger(AiExtractionService.class);
 
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
     @Value("${app.ai.slm-url:}")
     private String slmUrl;
 
     @Value("${app.ai.slm-api-key:}")
     private String slmApiKey;
 
-    @Value("${app.ai.timeout-seconds:15}")
+    @Value("${app.ai.timeout-seconds:30}")
     private int timeoutSeconds;
 
     public record ExtractionResult(String aiMode, List<ExtractedItem> items) {}
@@ -53,7 +56,7 @@ public class AiExtractionService {
         return new ExtractionResult("RULE_FALLBACK", runFallback(rawText, projectType, ruleFlags, checklist));
     }
 
-    private List<ExtractedItem> callSlm(String rawText, String projectType, List<String> checklist) {
+    private List<ExtractedItem> callSlm(String rawText, String projectType, List<String> checklist) throws Exception {
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(Duration.ofSeconds(timeoutSeconds));
         factory.setReadTimeout(Duration.ofSeconds(timeoutSeconds));
@@ -69,10 +72,17 @@ public class AiExtractionService {
             request.header("Authorization", "Bearer " + slmApiKey);
         }
 
-        SlmResponse response = request
+        // Read as raw String first so application/octet-stream from Modal doesn't break deserialization
+        String rawResponse = request
                 .body(new SlmRequest(rawText, projectType, checklist))
                 .retrieve()
-                .body(SlmResponse.class);
+                .body(String.class);
+
+        if (rawResponse == null || rawResponse.isBlank()) {
+            return List.of();
+        }
+
+        SlmResponse response = objectMapper.readValue(rawResponse, SlmResponse.class);
 
         if (response == null || response.items() == null) {
             return List.of();
