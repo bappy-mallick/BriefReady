@@ -8,62 +8,95 @@ import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 @Service
 public class BriefAssemblyService {
 
-    public AnalyzeResponse assemble(String originalText,
-                                    String projectType,
-                                    String aiMode,
-                                    List<RuleFlag> ruleFlags,
-                                    List<String> checklistItems,
-                                    List<ExtractedItem> verifiedItems) {
+    public AnalyzeResponse assemble(
+            String originalText,
+            String projectType,
+            String aiMode,
+            List<RuleFlag> ruleFlags,
+            List<String> checklistItems,
+            List<ExtractedItem> verifiedItems
+    ) {
+        List<ExtractedItem> confirmed = new ArrayList<>();
+        List<ExtractedItem> unclear = new ArrayList<>();
+        List<ExtractedItem> rawMissing = new ArrayList<>();
 
-        List<ExtractedItem> confirmed = verifiedItems.stream()
-                .filter(i -> i.status() == RequirementStatus.CONFIRMED)
-                .toList();
-        List<ExtractedItem> unclear = verifiedItems.stream()
-                .filter(i -> i.status() == RequirementStatus.UNCLEAR)
-                .toList();
-        List<ExtractedItem> missing = verifiedItems.stream()
-                .filter(i -> i.status() == RequirementStatus.MISSING)
-                .toList();
+        for (ExtractedItem item : verifiedItems) {
+            if (item.status() == RequirementStatus.CONFIRMED) {
+                confirmed.add(item);
+            } else if (item.status() == RequirementStatus.UNCLEAR) {
+                unclear.add(item);
+            } else {
+                rawMissing.add(item);
+            }
+        }
 
-        // Build draft brief: ONLY confirmed values, else "To be confirmed"
+        // 1. Deduplicate missing items while preserving order
+        Map<String, ExtractedItem> uniqueMissingMap = new LinkedHashMap<>();
+        for (ExtractedItem item : rawMissing) {
+            String key = normalizeKey(item.requirement());
+            if (!key.isBlank() && !isCoveredBy(item.requirement(), confirmed, unclear)) {
+                uniqueMissingMap.putIfAbsent(key, item);
+            }
+        }
+
+        // 2. Ensure no standard checklist item (e.g. "Launch deadline") was silently dropped by the SLM
+        for (String checkItem : checklistItems) {
+            String key = normalizeKey(checkItem);
+            if (!uniqueMissingMap.containsKey(key) && !isCoveredBy(checkItem, confirmed, unclear)) {
+                uniqueMissingMap.put(key, new ExtractedItem(
+                        checkItem,
+                        checkItem,
+                        RequirementStatus.MISSING,
+                        null,
+                        false,
+                        "Not mentioned in request",
+                        null,
+                        null
+                ));
+            }
+        }
+        List<ExtractedItem> missing = new ArrayList<>(uniqueMissingMap.values());
+
+        // 3. Consistent Clarity Score (confirmed=1.0, unclear=0.4, missing=0.0)
+        int total = confirmed.size() + unclear.size() + missing.size();
+        int clarityScore = total == 0
+                ? 0
+                : (int) Math.round(((confirmed.size() + (unclear.size() * 0.4)) / total) * 100.0);
+
+        // 4. Populate draftBrief with real extracted values
+        String budget = findBudget(ruleFlags, confirmed);
+        String timeline = findTimeline(ruleFlags, confirmed, unclear);
+        String scope = buildScopeSummary(ruleFlags, confirmed);
+
         Map<String, String> draftBrief = new LinkedHashMap<>();
         draftBrief.put("Project Type", projectType);
-        draftBrief.put("Budget", findConfirmedQuote(confirmed, "Budget"));
-        draftBrief.put("Timeline", findConfirmedQuote(confirmed, "Timeline"));
-        draftBrief.put("Scope / Volume", findConfirmedQuote(confirmed, "Scope / Volume"));
+        draftBrief.put("Budget", budget);
+        draftBrief.put("Timeline", timeline);
+        draftBrief.put("Scope / Volume", scope);
         draftBrief.put("Confirmed Requirements Count", String.valueOf(confirmed.size()));
         draftBrief.put("Open Clarifications", String.valueOf(unclear.size() + missing.size()));
 
-        // Deliverables checklist built ONLY from confirmed items
-        List<String> deliverables = confirmed.stream()
-                .map(i -> i.category() + ": " + i.requirement())
-                .toList();
+        // 5. Generate real deliverables instead of copied requirement strings
+        List<String> deliverablesChecklist = buildDeliverables(projectType, confirmed);
 
-        // Prioritized client questions
-        List<String> questions = new ArrayList<>();
-        for (ExtractedItem item : unclear) {
-            if (item.quote() != null && !item.quote().isBlank()) {
-                questions.add("Could you clarify what you mean by \"" + item.quote() + "\"?");
-            } else {
-                questions.add("Could you clarify: " + item.requirement() + "?");
-            }
+        // 6. Generate unique client questions only from unclear + missing
+        Set<String> questionSet = new LinkedHashSet<>();
+        for (ExtractedItem u : unclear) {
+            String target = (u.quote() != null && !u.quote().isBlank()) ? u.quote() : u.requirement();
+            questionSet.add("Could you clarify what you mean by \"" + target + "\"?");
         }
-        for (ExtractedItem item : missing) {
-            questions.add("Please confirm: " + item.requirement() + ".");
+        for (ExtractedItem m : missing) {
+            questionSet.add("Please confirm: " + m.requirement() + ".");
         }
-
-        // Clarity Score (0–100%)
-        int totalChecklist = Math.max(1, checklistItems.size());
-        long missingCount = missing.size();
-        int baseScore = (int) Math.round(((totalChecklist - missingCount) / (double) totalChecklist) * 100);
-        int vaguePenalty = Math.min(30, unclear.size() * 6);
-        int clarityScore = Math.max(0, Math.min(100, baseScore - vaguePenalty));
+        List<String> clientQuestions = new ArrayList<>(questionSet);
 
         return new AnalyzeResponse(
                 originalText,
@@ -76,16 +109,126 @@ public class BriefAssemblyService {
                 unclear,
                 missing,
                 draftBrief,
-                deliverables,
-                questions
+                deliverablesChecklist,
+                clientQuestions
         );
     }
 
-    private String findConfirmedQuote(List<ExtractedItem> confirmed, String category) {
-        return confirmed.stream()
-                .filter(i -> i.category().equalsIgnoreCase(category) && i.quote() != null)
-                .map(ExtractedItem::quote)
-                .findFirst()
-                .orElse("To be confirmed");
+    private String findBudget(List<RuleFlag> ruleFlags, List<ExtractedItem> confirmed) {
+        for (RuleFlag flag : ruleFlags) {
+            if ("BUDGET_DETECTED".equals(flag.type()) && flag.match() != null && !flag.match().isBlank()) {
+                return flag.match();
+            }
+        }
+        for (ExtractedItem item : confirmed) {
+            if (item.category().toLowerCase().contains("budget") && item.quote() != null) {
+                return item.quote();
+            }
+        }
+        return "To be confirmed";
+    }
+
+    private String findTimeline(List<RuleFlag> ruleFlags, List<ExtractedItem> confirmed, List<ExtractedItem> unclear) {
+        for (RuleFlag flag : ruleFlags) {
+            if ("DATE_DETECTED".equals(flag.type()) && flag.match() != null && !flag.match().isBlank()) {
+                return flag.match();
+            }
+        }
+        for (ExtractedItem item : confirmed) {
+            String cat = item.category().toLowerCase();
+            if ((cat.contains("deadline") || cat.contains("timeline")) && item.quote() != null) {
+                return item.quote();
+            }
+        }
+        for (ExtractedItem item : unclear) {
+            String cat = item.category().toLowerCase();
+            if ((cat.contains("deadline") || cat.contains("timeline")) && item.quote() != null) {
+                return item.quote() + " (needs clarification)";
+            }
+        }
+        return "To be confirmed";
+    }
+
+    private String buildScopeSummary(List<RuleFlag> ruleFlags, List<ExtractedItem> confirmed) {
+        Set<String> parts = new LinkedHashSet<>();
+
+        for (RuleFlag flag : ruleFlags) {
+            if ("COUNT_DETECTED".equals(flag.type()) && flag.match() != null && !flag.match().isBlank()) {
+                parts.add(flag.match());
+            }
+        }
+        for (ExtractedItem item : confirmed) {
+            String cat = item.category().toLowerCase();
+            if (cat.contains("budget") || cat.contains("deadline") || cat.contains("timeline")) {
+                continue;
+            }
+            if (item.quote() != null && !item.quote().isBlank()) {
+                parts.add(item.quote());
+            } else if (item.requirement() != null && !item.requirement().isBlank()) {
+                parts.add(item.requirement());
+            }
+        }
+
+        return parts.isEmpty() ? "To be confirmed" : String.join(", ", parts);
+    }
+
+    private List<String> buildDeliverables(String projectType, List<ExtractedItem> confirmed) {
+        Set<String> deliverables = new LinkedHashSet<>();
+
+        for (ExtractedItem item : confirmed) {
+            String cat = item.category().toLowerCase();
+            String text = (item.requirement() + " " + (item.quote() != null ? item.quote() : "")).toLowerCase();
+
+            if (cat.contains("budget") || cat.contains("deadline") || cat.contains("timeline")) {
+                continue;
+            } else if (cat.contains("platform") || text.contains("ios") || text.contains("android")) {
+                deliverables.add("Build and package " + projectType + " for " + (item.quote() != null ? item.quote() : "target platforms"));
+            } else if (text.contains("push") || text.contains("notification") || text.contains("reminder")) {
+                deliverables.add("Integrate push notification and reminder system");
+            } else if (text.contains("book") || text.contains("slot") || text.contains("booking")) {
+                deliverables.add("Develop booking and slot reservation module");
+            } else if (text.contains("browse") || text.contains("catalog") || text.contains("class")) {
+                deliverables.add("Build browsing interface for listings/classes");
+            } else if (text.contains("payment") || text.contains("razorpay") || text.contains("stripe")) {
+                deliverables.add("Integrate payment gateway (" + (item.quote() != null ? item.quote() : "checkout flow") + ")");
+            } else {
+                String cleanReq = item.requirement().replaceFirst("(?i)^\\w+:\\s*", "").trim();
+                deliverables.add("Deliver: " + cleanReq);
+            }
+        }
+
+        if (deliverables.isEmpty()) {
+            deliverables.add("Core " + projectType + " setup and initial prototype");
+        }
+        return new ArrayList<>(deliverables);
+    }
+
+    private boolean isCoveredBy(String checklistItem, List<ExtractedItem> confirmed, List<ExtractedItem> unclear) {
+        String key = normalizeKey(checklistItem);
+        for (ExtractedItem item : confirmed) {
+            if (normalizeKey(item.category()).equals(key) || categoriesOverlap(item.category(), checklistItem)) {
+                return true;
+            }
+        }
+        for (ExtractedItem item : unclear) {
+            if (normalizeKey(item.category()).equals(key) || categoriesOverlap(item.category(), checklistItem)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean categoriesOverlap(String a, String b) {
+        String na = normalizeKey(a);
+        String nb = normalizeKey(b);
+        return !na.isBlank() && !nb.isBlank() && (na.contains(nb) || nb.contains(na));
+    }
+
+    private String normalizeKey(String text) {
+        if (text == null) return "";
+        return text.toLowerCase()
+                .replaceAll("\\([^)]*\\)", "")
+                .replaceAll("[^a-z0-9]+", " ")
+                .trim();
     }
 }
