@@ -18,7 +18,7 @@ import java.util.regex.Pattern;
 @Service
 public class BriefAssemblyService {
 
-    private static final Pattern NUMBER_OR_PERCENT_PATTERN = Pattern.compile("\\b\\d+%?\\b");
+    private static final Pattern NUMBER_OR_PERCENT_PATTERN = Pattern.compile("\\b\\d+(?:\\.\\d+)?%?");
 
     public AnalyzeResponse assemble(
             String originalText,
@@ -33,6 +33,14 @@ public class BriefAssemblyService {
         List<ExtractedItem> rawMissing = new ArrayList<>();
 
         for (ExtractedItem item : verifiedItems) {
+            // Reject garbage budget quotes like "rs, " that have no digits or currency symbols
+            if (item.category() != null && item.category().toLowerCase().contains("budget")
+                    && item.status() == RequirementStatus.CONFIRMED) {
+                String q = item.quote() != null ? item.quote() : "";
+                if (!q.matches(".*(\\d|[₹$€£]).*")) {
+                    continue;
+                }
+            }
             // 1. Strip invented numbers/percentages not present in originalText (e.g. "50% mobile-friendly")
             String cleanRequirement = sanitizeInventedNumbers(item.requirement(), originalText);
             // 2. Fix wrong category mapping (e.g. pages mapped to "Primary goal")

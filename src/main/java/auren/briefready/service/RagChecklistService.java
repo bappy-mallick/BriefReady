@@ -3,13 +3,38 @@ package auren.briefready.service;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
-import java.util.Map;
 
 @Service
 public class RagChecklistService {
 
-    private static final Map<String, List<String>> CHECKLISTS = Map.of(
-            "E-commerce", List.of(
+    public String detectProjectType(String rawText) {
+        if (rawText == null || rawText.isBlank()) {
+            return "General";
+        }
+
+        // Remove negated clauses like "Do NOT include a blog, login system, or payment gateway."
+        String cleaned = rawText.toLowerCase()
+                .replaceAll("\\b(do not include|don't include|no need for|exclude|without)\\b[^.!?;]*", " ");
+
+        // Check Mobile App BEFORE E-commerce so "mobile app ... Razorpay" stays Mobile App
+        if (containsAny(cleaned, "mobile app", "android", "ios", "react native", "flutter", "play store", "app store")) {
+            return "Mobile App";
+        }
+
+        if (containsAny(cleaned, "e-commerce", "ecommerce", "online store", "shop", "shopping cart", "checkout", "razorpay", "stripe", "product catalog")) {
+            return "E-commerce";
+        }
+
+        if (containsAny(cleaned, "website", "web app", "landing page", "portfolio", "site", "saas")) {
+            return "Website";
+        }
+
+        return "General";
+    }
+
+    public List<String> getChecklist(String projectType) {
+        return switch (projectType) {
+            case "E-commerce" -> List.of(
                     "Target audience & product catalog size",
                     "Payment gateway integration (Stripe, Razorpay, COD)",
                     "Shipping, taxes & order tracking rules",
@@ -19,8 +44,8 @@ public class RagChecklistService {
                     "Content owner (product photos, descriptions, copy)",
                     "Number of design/code revisions included",
                     "Hosting, domain & maintenance ownership"
-            ),
-            "Mobile App", List.of(
+            );
+            case "Mobile App" -> List.of(
                     "Platforms required (iOS, Android, or both / cross-platform)",
                     "Core user flows & key features (MVP scope)",
                     "Authentication & user roles",
@@ -30,8 +55,8 @@ public class RagChecklistService {
                     "Launch deadline",
                     "Content & design assets owner",
                     "Number of revisions & post-launch support"
-            ),
-            "Website", List.of(
+            );
+            case "Website" -> List.of(
                     "Primary goal of the website (leads, portfolio, info, booking)",
                     "Pages required (Home, About, Services, Contact, etc.)",
                     "Design style / reference sites",
@@ -41,8 +66,8 @@ public class RagChecklistService {
                     "Content owner (text, images, logo)",
                     "Number of design revisions included",
                     "Hosting, domain & SEO requirements"
-            ),
-            "General", List.of(
+            );
+            default -> List.of(
                     "Core goal & success criteria",
                     "Deliverables & scope boundaries",
                     "Key features / integrations",
@@ -50,31 +75,13 @@ public class RagChecklistService {
                     "Target deadline",
                     "Content / assets owner",
                     "Number of revisions included"
-            )
-    );
-
-    public String detectProjectType(String text) {
-        String lower = text.toLowerCase();
-
-        if (containsAny(lower, "e-commerce", "ecommerce", "online store", "shop", "cart", "checkout", "payment", "products", "razorpay", "stripe")) {
-            return "E-commerce";
-        }
-        if (containsAny(lower, "mobile app", "android", "ios", "flutter", "react native", "play store", "app store", "apk")) {
-            return "Mobile App";
-        }
-        if (containsAny(lower, "website", "site", "landing page", "web app", "portfolio", "blog", "webpage", "pages")) {
-            return "Website";
-        }
-        return "General";
-    }
-
-    public List<String> getChecklist(String projectType) {
-        return CHECKLISTS.getOrDefault(projectType, CHECKLISTS.get("General"));
+            );
+        };
     }
 
     private boolean containsAny(String text, String... keywords) {
-        for (String k : keywords) {
-            if (text.contains(k)) {
+        for (String kw : keywords) {
+            if (text.contains(kw)) {
                 return true;
             }
         }
