@@ -12,9 +12,13 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Service
 public class BriefAssemblyService {
+
+    private static final Pattern NUMBER_OR_PERCENT_PATTERN = Pattern.compile("\\b\\d+%?\\b");
 
     public AnalyzeResponse assemble(
             String originalText,
@@ -29,16 +33,38 @@ public class BriefAssemblyService {
         List<ExtractedItem> rawMissing = new ArrayList<>();
 
         for (ExtractedItem item : verifiedItems) {
-            if (item.status() == RequirementStatus.CONFIRMED) {
-                confirmed.add(item);
-            } else if (item.status() == RequirementStatus.UNCLEAR) {
-                unclear.add(item);
+            // 1. Strip invented numbers/percentages not present in originalText (e.g. "50% mobile-friendly")
+            String cleanRequirement = sanitizeInventedNumbers(item.requirement(), originalText);
+            // 2. Fix wrong category mapping (e.g. pages mapped to "Primary goal")
+            String cleanCategory = fixCategoryMapping(item.category(), cleanRequirement, item.quote());
+
+            ExtractedItem cleaned = new ExtractedItem(
+                    cleanCategory,
+                    cleanRequirement,
+                    item.status(),
+                    item.quote(),
+                    item.quoteVerified(),
+                    item.reason(),
+                    item.startIndex(),
+                    item.endIndex()
+            );
+
+            if (cleaned.status() == RequirementStatus.CONFIRMED) {
+                confirmed.add(cleaned);
+            } else if (cleaned.status() == RequirementStatus.UNCLEAR) {
+                unclear.add(cleaned);
             } else {
-                rawMissing.add(item);
+                rawMissing.add(cleaned);
             }
         }
 
-        // 1. Deduplicate missing items while preserving order
+        // 3. Ensure VAGUE_WORD rule flags (e.g. "modern") always appear in `unclear`
+        promoteVagueFlagsToUnclear(originalText, ruleFlags, unclear);
+
+        // 4. Ensure "Home" page is not skipped when Home page is explicitly mentioned
+        ensureHomePageExtracted(originalText, projectType, confirmed);
+
+        // 5. Deduplicate missing items while preserving order
         Map<String, ExtractedItem> uniqueMissingMap = new LinkedHashMap<>();
         for (ExtractedItem item : rawMissing) {
             String key = normalizeKey(item.requirement());
@@ -47,7 +73,7 @@ public class BriefAssemblyService {
             }
         }
 
-        // 2. Ensure no standard checklist item (e.g. "Launch deadline") was silently dropped by the SLM
+        // 6. Ensure every standard checklist item (e.g. Primary goal, Launch deadline, Revisions) is accounted for
         for (String checkItem : checklistItems) {
             String key = normalizeKey(checkItem);
             if (!uniqueMissingMap.containsKey(key) && !isCoveredBy(checkItem, confirmed, unclear)) {
@@ -65,13 +91,13 @@ public class BriefAssemblyService {
         }
         List<ExtractedItem> missing = new ArrayList<>(uniqueMissingMap.values());
 
-        // 3. Consistent Clarity Score (confirmed=1.0, unclear=0.4, missing=0.0)
+        // 7. Consistent Clarity Score (confirmed=1.0, unclear=0.4, missing=0.0)
         int total = confirmed.size() + unclear.size() + missing.size();
         int clarityScore = total == 0
                 ? 0
                 : (int) Math.round(((confirmed.size() + (unclear.size() * 0.4)) / total) * 100.0);
 
-        // 4. Populate draftBrief with real extracted values
+        // 8. Populate draftBrief with real extracted values
         String budget = findBudget(ruleFlags, confirmed);
         String timeline = findTimeline(ruleFlags, confirmed, unclear);
         String scope = buildScopeSummary(ruleFlags, confirmed);
@@ -84,10 +110,10 @@ public class BriefAssemblyService {
         draftBrief.put("Confirmed Requirements Count", String.valueOf(confirmed.size()));
         draftBrief.put("Open Clarifications", String.valueOf(unclear.size() + missing.size()));
 
-        // 5. Generate real deliverables instead of copied requirement strings
+        // 9. Generate real, sanitized deliverables
         List<String> deliverablesChecklist = buildDeliverables(projectType, confirmed);
 
-        // 6. Generate unique client questions only from unclear + missing
+        // 10. Generate unique client questions only from unclear + missing
         Set<String> questionSet = new LinkedHashSet<>();
         for (ExtractedItem u : unclear) {
             String target = (u.quote() != null && !u.quote().isBlank()) ? u.quote() : u.requirement();
@@ -112,6 +138,92 @@ public class BriefAssemblyService {
                 deliverablesChecklist,
                 clientQuestions
         );
+    }
+
+    private String sanitizeInventedNumbers(String requirement, String originalText) {
+        if (requirement == null || requirement.isBlank()) return "";
+        String lowerOriginal = originalText.toLowerCase();
+        Matcher matcher = NUMBER_OR_PERCENT_PATTERN.matcher(requirement);
+        StringBuffer sb = new StringBuffer();
+        while (matcher.find()) {
+            String token = matcher.group();
+            // If the SLM invented a number or percentage (like "50%") not in the raw text, strip it
+            if (!lowerOriginal.contains(token.toLowerCase())) {
+                matcher.appendReplacement(sb, "");
+            } else {
+                matcher.appendReplacement(sb, Matcher.quoteReplacement(token));
+            }
+        }
+        matcher.appendTail(sb);
+        String cleaned = sb.toString().replaceAll("\\s{2,}", " ").trim();
+        return cleaned.isEmpty() ? requirement : cleaned;
+    }
+
+    private String fixCategoryMapping(String category, String requirement, String quote) {
+        String cat = category != null ? category : "General";
+        String combined = (requirement + " " + (quote != null ? quote : "")).toLowerCase();
+        boolean isPagesItem = combined.contains("page") || combined.contains("home")
+                || combined.contains("about") || combined.contains("services")
+                || combined.contains("pricing") || combined.contains("contact page");
+
+        if (isPagesItem && cat.toLowerCase().contains("primary goal")) {
+            return "Pages required (Home, About, Services, Contact, etc.)";
+        }
+        return cat;
+    }
+
+    private void promoteVagueFlagsToUnclear(String originalText, List<RuleFlag> ruleFlags, List<ExtractedItem> unclear) {
+        String lowerText = originalText.toLowerCase();
+        for (RuleFlag flag : ruleFlags) {
+            if (!"VAGUE_WORD".equals(flag.type()) || flag.match() == null || flag.match().isBlank()) {
+                continue;
+            }
+            String matchLower = flag.match().toLowerCase();
+            boolean alreadyUnclear = unclear.stream().anyMatch(u ->
+                    (u.quote() != null && u.quote().toLowerCase().contains(matchLower))
+                            || u.requirement().toLowerCase().contains(matchLower));
+
+            if (!alreadyUnclear) {
+                int start = lowerText.indexOf(matchLower);
+                Integer startIndex = start >= 0 ? start : null;
+                Integer endIndex = start >= 0 ? start + flag.match().length() : null;
+                unclear.add(new ExtractedItem(
+                        "Design style / reference sites",
+                        "Vague requirement phrasing: \"" + flag.match() + "\"",
+                        RequirementStatus.UNCLEAR,
+                        flag.match(),
+                        startIndex != null,
+                        flag.note(),
+                        startIndex,
+                        endIndex
+                ));
+            }
+        }
+    }
+
+    private void ensureHomePageExtracted(String originalText, String projectType, List<ExtractedItem> confirmed) {
+        if (!"Website".equalsIgnoreCase(projectType)) return;
+        String lower = originalText.toLowerCase();
+        int idx = lower.indexOf("home");
+        if (idx < 0) return;
+
+        boolean alreadyExtracted = confirmed.stream().anyMatch(c ->
+                (c.quote() != null && c.quote().toLowerCase().contains("home"))
+                        || c.requirement().toLowerCase().contains("home"));
+
+        if (!alreadyExtracted) {
+            String exactQuote = originalText.substring(idx, idx + 4);
+            confirmed.add(new ExtractedItem(
+                    "Pages required (Home, About, Services, Contact, etc.)",
+                    "Home page required",
+                    RequirementStatus.CONFIRMED,
+                    exactQuote,
+                    true,
+                    "Explicitly mentioned in request",
+                    idx,
+                    idx + 4
+            ));
+        }
     }
 
     private String findBudget(List<RuleFlag> ruleFlags, List<ExtractedItem> confirmed) {
@@ -183,6 +295,12 @@ public class BriefAssemblyService {
                 continue;
             } else if (cat.contains("platform") || text.contains("ios") || text.contains("android")) {
                 deliverables.add("Build and package " + projectType + " for " + (item.quote() != null ? item.quote() : "target platforms"));
+            } else if (text.contains("mobile-friendly") || text.contains("responsive")) {
+                deliverables.add("Implement responsive, mobile-friendly UI layout");
+            } else if (text.contains("whatsapp")) {
+                deliverables.add("Integrate WhatsApp chat/contact action");
+            } else if (text.contains("contact form")) {
+                deliverables.add("Build and validate contact form");
             } else if (text.contains("push") || text.contains("notification") || text.contains("reminder")) {
                 deliverables.add("Integrate push notification and reminder system");
             } else if (text.contains("book") || text.contains("slot") || text.contains("booking")) {
