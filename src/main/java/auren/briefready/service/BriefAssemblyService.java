@@ -155,7 +155,13 @@ public class BriefAssemblyService {
             }
         }
         matcher.appendTail(sb);
-        String cleaned = sb.toString().replaceAll("\\s{2,}", " ").trim();
+        String cleaned = sb.toString()
+                .replaceAll("^\\s*%+\\s*", "")
+                .replaceAll("\\s{2,}", " ")
+                .trim();
+        if (!cleaned.isEmpty()) {
+            cleaned = Character.toUpperCase(cleaned.charAt(0)) + cleaned.substring(1);
+        }
         return cleaned.isEmpty() ? requirement : cleaned;
     }
 
@@ -168,6 +174,12 @@ public class BriefAssemblyService {
 
         if (isPagesItem && cat.toLowerCase().contains("primary goal")) {
             return "Pages required (Home, About, Services, Contact, etc.)";
+        }
+        boolean isDesignItem = combined.contains("mobile-friendly") || combined.contains("responsive")
+                || combined.contains("modern") || combined.contains("design");
+
+        if (isDesignItem && cat.toLowerCase().contains("revision")) {
+            return "Design style / reference sites";
         }
         return cat;
     }
